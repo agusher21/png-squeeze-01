@@ -8,7 +8,11 @@
 //     fewest-distinct-pairs), screened by actual zlib level-6 bytes.
 //  3. The best filtered stream is deflated at zlib level 9 with a strategy
 //     sweep, plus a block-split variant (fresh Huffman per 32/64 KiB block
-//     via Z_SYNC_FLUSH). Keep the smallest by actual bytes.
+//     via Z_SYNC_FLUSH). On noisy streams (zlib-9 ratio > 0.022) a
+//     from-scratch optimal-parse deflate (hash-chain sublen frontier,
+//     shortest-path DP, both cost-model seeds, Huffman lengths from a heap)
+//     runs as well, and the smallest deflate wins. Grey streams also get a
+//     per-row brute-force filter pass, whose stream the optimal parse uses.
 //  4. Self-verify by decoding the output and comparing RGBA exactly.
 // Deterministic: fixed work counts everywhere, no clock, no randomness.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -446,6 +450,456 @@ function deflateSplit(data: Uint8Array, blockSize: number, strategy: number): Bu
   return Buffer.concat([head, ...parts, tail]);
 }
 
+// ---------- Optimal-parse deflate (zopfli-style, from scratch) ----------
+// Replaces zlib for streams where it wins (see the ratio screen in
+// compressImage). Three ideas, all reimplemented here:
+//  * Per-position Pareto frontier of (match length, cheapest distance) —
+//    the "sublen" table: for each length, the cheapest distance achieving
+//    it. The DP can then take short matches at near distances, which a
+//    longest/nearest-only candidate set cannot express.
+//  * Shortest-path DP over literal + every length-symbol boundary, with the
+//    Huffman cost model re-estimated from the previous parse. Two seeds are
+//    tried per block (raw byte histogram = literal-heavy basin, greedy
+//    parse = match-heavy basin); both refinement passes go to the winner.
+//  * Plain Huffman lengths (heap) clamped to the bit limit, with the Kraft
+//    sum repaired to exactly 1 on the count vector (zlib's combined move).
+//    An earlier package-merge attempt built near-balanced trees (7.0 vs
+//    2.7 bits/symbol on literal-heavy blocks) and is not used.
+const OPT_LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const OPT_LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const OPT_DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const OPT_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const OPT_LEN_SYM = new Uint16Array(259);
+{ let s = 0; for (let l = 3; l <= 258; l++) { while (s < 28 && l >= OPT_LEN_BASE[s + 1]) s++; OPT_LEN_SYM[l] = 257 + s; } }
+const OPT_DIST_SYM = new Uint8Array(32769);
+{ let s = 0; for (let d = 1; d <= 32768; d++) { while (s < 29 && d >= OPT_DIST_BASE[s + 1]) s++; OPT_DIST_SYM[d] = s; } }
+const OPT_LEN_BOUNDARY = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const OPT_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const OPT_MAXR = 8;
+const OPT_BLOCK = 65536;
+const OPT_CHAIN = 64;
+
+interface OptSym { lit: number; len: number; dist: number } // lit >= 0: literal; lit < 0: match (len, dist)
+interface OptFrontier { cnt: Uint8Array; flen: Uint16Array; fdist: Uint16Array }
+
+function optLengths(freq: Uint32Array, maxBits: number): Uint8Array {
+  const n = freq.length;
+  const lengths = new Uint8Array(n);
+  const syms: number[] = [];
+  for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
+  if (syms.length === 0) return lengths;
+  if (syms.length === 1) { lengths[syms[0]] = 1; return lengths; }
+  interface HNode { w: number; sym: number; kids: HNode[] | null }
+  const heap: HNode[] = syms.map((s) => ({ w: freq[s], sym: s, kids: null }));
+  heap.sort((a, b) => a.w - b.w);
+  const push = (x: HNode): void => {
+    heap.push(x);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[i].w < heap[p].w) { const t = heap[i]; heap[i] = heap[p]; heap[p] = t; i = p; }
+      else break;
+    }
+  };
+  const pop = (): HNode => {
+    const top = heap[0];
+    const last = heap.pop() as HNode;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < heap.length && heap[l].w < heap[m].w) m = l;
+        if (r < heap.length && heap[r].w < heap[m].w) m = r;
+        if (m === i) break;
+        const t = heap[i]; heap[i] = heap[m]; heap[m] = t; i = m;
+      }
+    }
+    return top;
+  };
+  while (heap.length > 1) {
+    const a = pop(), b = pop();
+    push({ w: a.w + b.w, sym: -1, kids: [a, b] });
+  }
+  const walk = (nd: HNode, d: number): void => {
+    if (nd.sym >= 0) { lengths[nd.sym] = Math.max(1, d); return; }
+    walk((nd.kids as HNode[])[0], d + 1);
+    walk((nd.kids as HNode[])[1], d + 1);
+  };
+  walk(heap[0], 0);
+  // Clamp over-long codes, then repair the count vector to Kraft == 1.
+  const blCount = new Uint32Array(maxBits + 1);
+  for (const s of syms) {
+    if (lengths[s] > maxBits) lengths[s] = maxBits;
+    blCount[lengths[s]]++;
+  }
+  const target = 1 << maxBits;
+  let kraftNum = 0;
+  for (let l = 1; l <= maxBits; l++) kraftNum += blCount[l] * (1 << (maxBits - l));
+  let guard = 0;
+  while (kraftNum > target) {
+    if (++guard > 100000) break;
+    // Combined move: push one code one level deeper as two codes
+    // (Kraft-neutral, count +1), then remove one overflow code at maxBits
+    // (Kraft -1 unit, count -1). Net: Kraft -exactly 1 unit.
+    let b = maxBits - 1;
+    while (b > 0 && blCount[b] === 0) b--;
+    if (b === 0) break;
+    blCount[b]--;
+    blCount[b + 1] += 2;
+    blCount[maxBits]--;
+    kraftNum -= 1;
+  }
+  const sorted = [...syms].sort((a, b) => freq[b] - freq[a] || a - b);
+  let idx = 0;
+  for (let l = 1; l <= maxBits; l++) {
+    for (let k = 0; k < blCount[l]; k++) lengths[sorted[idx++]] = l;
+  }
+  return lengths;
+}
+
+function optCodes(lengths: Uint8Array): Uint32Array {
+  let maxLen = 0;
+  for (const l of lengths) if (l > maxLen) maxLen = l;
+  const blCount = new Uint16Array(maxLen + 1);
+  for (const l of lengths) if (l > 0) blCount[l]++;
+  const nextCode = new Uint32Array(maxLen + 1);
+  let code = 0;
+  for (let bits = 1; bits <= maxLen; bits++) { code = (code + blCount[bits - 1]) << 1; nextCode[bits] = code; }
+  const codes = new Uint32Array(lengths.length);
+  for (let i = 0; i < lengths.length; i++) {
+    const l = lengths[i];
+    if (l > 0) {
+      let c = nextCode[l]++;
+      let rev = 0;
+      for (let k = 0; k < l; k++) { rev = (rev << 1) | (c & 1); c >>>= 1; }
+      codes[i] = rev;
+    }
+  }
+  return codes;
+}
+
+class OptBitWriter {
+  buf: Uint8Array;
+  pos = 0;
+  acc = 0;
+  nbits = 0;
+  constructor(cap: number) { this.buf = new Uint8Array(cap); }
+  write(code: number, len: number): void {
+    this.acc |= code << this.nbits;
+    this.nbits += len;
+    while (this.nbits >= 8) { this.buf[this.pos++] = this.acc & 0xff; this.acc >>>= 8; this.nbits -= 8; }
+  }
+  flush(): Uint8Array {
+    if (this.nbits > 0) { this.buf[this.pos++] = this.acc & 0xff; this.acc = 0; this.nbits = 0; }
+    return this.buf.subarray(0, this.pos);
+  }
+}
+
+function optFindFrontiers(data: Uint8Array, start: number, end: number, chainLimit: number): OptFrontier {
+  const n = end - start;
+  const base = Math.max(0, start - 32768);
+  const cnt = new Uint8Array(n);
+  const flen = new Uint16Array(n * OPT_MAXR);
+  const fdist = new Uint16Array(n * OPT_MAXR);
+  const head = new Int32Array(65536).fill(-1);
+  const prev = new Int32Array(end - base).fill(-1);
+  const hashAt = (p: number): number => {
+    const v = (data[p] << 16) | (data[p + 1] << 8) | data[p + 2];
+    return (Math.imul(v, 0x9e3779b1) >>> 16) & 0xffff;
+  };
+  for (let p = base; p < start; p++) {
+    if (p + 2 >= end) break;
+    const h = hashAt(p);
+    prev[p - base] = head[h]; head[h] = p;
+  }
+  let prevLongestDist = 0;
+  let prevLongestLen = 0;
+  const candL = new Int16Array(OPT_MAXR + 1);
+  const candD = new Int32Array(OPT_MAXR + 1);
+  for (let i = 0; i < n; i++) {
+    const p = start + i;
+    const maxLen = Math.min(258, end - p);
+    let nc = 0;
+    if (prevLongestLen > 1 && prevLongestDist > 0 && p - prevLongestDist >= base) {
+      const d = prevLongestDist;
+      let l = 0;
+      const lim = Math.min(maxLen, prevLongestLen - 1);
+      while (l < lim && data[p - d + l] === data[p + l]) l++;
+      if (l >= 3) { candL[nc] = l; candD[nc] = d; nc++; }
+    }
+    if (p + 2 < end) {
+      const h = hashAt(p);
+      let c = head[h];
+      let tries = 0;
+      let best = 0;
+      while (c !== -1 && tries < chainLimit) {
+        const dist = p - c;
+        if (dist > 32768) break;
+        tries++;
+        // Verify the first three bytes ALWAYS: the hash is 16-bit, so
+        // collisions happen, and the length check below only looks at
+        // offset `best` — it cannot substitute for this check.
+        if (data[c] !== data[p] || data[c + 1] !== data[p + 1] || data[c + 2] !== data[p + 2]) { c = prev[c - base]; continue; }
+        if (best >= 3 && (best >= maxLen || data[c + best] !== data[p + best])) { c = prev[c - base]; continue; }
+        let l = 3;
+        while (l < maxLen && data[c + l] === data[p + l]) l++;
+        if (l > best) {
+          best = l;
+          if (nc < OPT_MAXR + 1) { candL[nc] = l; candD[nc] = dist; nc++; }
+          if (l >= maxLen) break;
+        }
+        c = prev[c - base];
+      }
+      prev[p - base] = head[h]; head[h] = p;
+      for (let a = 1; a < nc; a++) {
+        const L = candL[a], D = candD[a];
+        let b = a - 1;
+        while (b >= 0 && candD[b] > D) { candL[b + 1] = candL[b]; candD[b + 1] = candD[b]; b--; }
+        candL[b + 1] = L; candD[b + 1] = D;
+      }
+      let kept = 0;
+      let maxL = 0;
+      for (let a = 0; a < nc; a++) {
+        if (candL[a] > maxL) {
+          maxL = candL[a];
+          if (kept < OPT_MAXR) { flen[i * OPT_MAXR + kept] = candL[a]; fdist[i * OPT_MAXR + kept] = candD[a]; kept++; }
+        }
+      }
+      cnt[i] = kept;
+      prevLongestDist = maxL > 0 ? fdist[i * OPT_MAXR + kept - 1] : 0;
+      prevLongestLen = maxL;
+    } else {
+      let kept = 0;
+      let maxL = 0;
+      for (let a = 0; a < nc; a++) {
+        if (candL[a] > maxL) {
+          maxL = candL[a];
+          if (kept < OPT_MAXR) { flen[i * OPT_MAXR + kept] = candL[a]; fdist[i * OPT_MAXR + kept] = candD[a]; kept++; }
+        }
+      }
+      cnt[i] = kept;
+      prevLongestDist = 0; prevLongestLen = 0;
+    }
+  }
+  return { cnt, flen, fdist };
+}
+
+function optGreedyParse(data: Uint8Array, start: number, end: number, fr: OptFrontier): OptSym[] {
+  const n = end - start;
+  const seq: OptSym[] = [];
+  let i = 0;
+  const bestAt = (j: number): [number, number] => {
+    const k = fr.cnt[j];
+    if (k === 0) return [0, 0];
+    return [fr.flen[j * OPT_MAXR + k - 1], fr.fdist[j * OPT_MAXR + k - 1]];
+  };
+  while (i < n) {
+    const [L, D] = bestAt(i);
+    if (L >= 3 && i + 1 < n) {
+      const [L2] = bestAt(i + 1);
+      if (L2 > L) { seq.push({ lit: data[start + i], len: 0, dist: 0 }); i++; continue; }
+    }
+    if (L >= 3) { seq.push({ lit: -1, len: L, dist: D }); i += L; }
+    else { seq.push({ lit: data[start + i], len: 0, dist: 0 }); i++; }
+  }
+  return seq;
+}
+
+function optFreqsOf(seq: OptSym[]): { llFreq: Uint32Array; dFreq: Uint32Array } {
+  const llFreq = new Uint32Array(288);
+  const dFreq = new Uint32Array(32);
+  for (const s of seq) {
+    if (s.lit >= 0) llFreq[s.lit]++;
+    else { llFreq[OPT_LEN_SYM[s.len]]++; dFreq[OPT_DIST_SYM[s.dist]]++; }
+  }
+  llFreq[256] = 1;
+  return { llFreq, dFreq };
+}
+
+function optDpParse(data: Uint8Array, start: number, end: number, fr: OptFrontier, llLengths: Uint8Array, distLengths: Uint8Array): OptSym[] {
+  const n = end - start;
+  const litCost = new Float64Array(256);
+  for (let b = 0; b < 256; b++) litCost[b] = llLengths[b] === 0 ? 9 : llLengths[b];
+  const lenCost = new Float64Array(259);
+  for (let l = 3; l <= 258; l++) lenCost[l] = (llLengths[OPT_LEN_SYM[l]] === 0 ? 7 : llLengths[OPT_LEN_SYM[l]]) + OPT_LEN_EXTRA[OPT_LEN_SYM[l] - 257];
+  const distCost = new Float64Array(32769);
+  for (let d = 1; d <= 32768; d++) distCost[d] = (distLengths[OPT_DIST_SYM[d]] === 0 ? 5 : distLengths[OPT_DIST_SYM[d]]) + OPT_DIST_EXTRA[OPT_DIST_SYM[d]];
+  const litPrefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) litPrefix[i + 1] = litPrefix[i] + litCost[data[start + i]];
+  const cost = new Float64Array(n + 1).fill(Infinity);
+  const dec = new Int32Array(n + 1);
+  const decDist = new Int32Array(n + 1);
+  cost[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const c0 = cost[i];
+    if (!isFinite(c0)) continue;
+    const nc = c0 + litCost[data[start + i]];
+    if (nc < cost[i + 1]) { cost[i + 1] = nc; dec[i + 1] = 0; }
+    const k = fr.cnt[i];
+    if (k === 0) continue;
+    const fbase = i * OPT_MAXR;
+    let prevL = 0;
+    for (let r = 0; r < k; r++) {
+      const L = fr.flen[fbase + r];
+      const D = fr.fdist[fbase + r];
+      const dc = c0 + distCost[D];
+      for (let bi = 0; bi < OPT_LEN_BOUNDARY.length; bi++) {
+        const b = OPT_LEN_BOUNDARY[bi];
+        if (b <= prevL) continue;
+        if (b > L) break;
+        // Dominance prune on the INCREMENTAL cost only (dist + len code):
+        // if the literals covering the same span are no more expensive,
+        // the match can never help (same landing position, no higher cost).
+        const inc = distCost[D] + lenCost[b];
+        if (inc >= litPrefix[i + b] - litPrefix[i]) continue;
+        const mCost = dc + lenCost[b];
+        if (mCost < cost[i + b]) { cost[i + b] = mCost; dec[i + b] = b; decDist[i + b] = D; }
+      }
+      if (L > prevL && L > 3 && OPT_LEN_BOUNDARY.indexOf(L) === -1) {
+        const inc = distCost[D] + lenCost[L];
+        if (inc < litPrefix[i + L] - litPrefix[i]) {
+          const mCost = dc + lenCost[L];
+          if (mCost < cost[i + L]) { cost[i + L] = mCost; dec[i + L] = L; decDist[i + L] = D; }
+        }
+      }
+      prevL = L;
+      if (L >= 258) break;
+    }
+  }
+  const seq: OptSym[] = [];
+  let i = n;
+  while (i > 0) {
+    const l = dec[i];
+    if (l === 0) { seq.push({ lit: data[start + i - 1], len: 0, dist: 0 }); i -= 1; }
+    else { seq.push({ lit: -1, len: l, dist: decDist[i] }); i -= l; }
+  }
+  seq.reverse();
+  return seq;
+}
+
+function optEmitBlock(bw: OptBitWriter, seq: OptSym[], isLast: boolean, llLengths: Uint8Array, distLengths: Uint8Array): void {
+  let hlit = 288; while (hlit > 257 && llLengths[hlit - 1] === 0) hlit--;
+  let hdist = 32; while (hdist > 1 && distLengths[hdist - 1] === 0) hdist--;
+  const all = new Uint8Array(hlit + hdist);
+  all.set(llLengths.subarray(0, hlit), 0);
+  all.set(distLengths.subarray(0, hdist), hlit);
+  const clSeq: Array<{ sym: number; extra: number; bits: number }> = [];
+  let i = 0;
+  while (i < all.length) {
+    const v = all[i];
+    let run = 1;
+    while (i + run < all.length && all[i + run] === v) run++;
+    if (v === 0) {
+      let r = run;
+      while (r >= 11) { const take = Math.min(r, 138); clSeq.push({ sym: 18, extra: take - 11, bits: 7 }); r -= take; }
+      while (r >= 3) { const take = Math.min(r, 10); clSeq.push({ sym: 17, extra: take - 3, bits: 3 }); r -= take; }
+      while (r > 0) { clSeq.push({ sym: 0, extra: 0, bits: 0 }); r--; }
+    } else {
+      clSeq.push({ sym: v, extra: 0, bits: 0 });
+      let r = run - 1;
+      while (r >= 3) { const take = Math.min(r, 6); clSeq.push({ sym: 16, extra: take - 3, bits: 2 }); r -= take; }
+      while (r > 0) { clSeq.push({ sym: v, extra: 0, bits: 0 }); r--; }
+    }
+    i += run;
+  }
+  const clFreq = new Uint32Array(19);
+  for (const e of clSeq) clFreq[e.sym]++;
+  const clLengths = optLengths(clFreq, 7);
+  const clCodes = optCodes(clLengths);
+  let hclen = 19;
+  while (hclen > 4 && clLengths[OPT_CL_ORDER[hclen - 1]] === 0) hclen--;
+  bw.write(isLast ? 1 : 0, 1);
+  bw.write(2, 2);
+  bw.write(hlit - 257, 5);
+  bw.write(hdist - 1, 5);
+  bw.write(hclen - 4, 4);
+  for (let k = 0; k < hclen; k++) bw.write(clLengths[OPT_CL_ORDER[k]], 3);
+  for (const e of clSeq) {
+    bw.write(clCodes[e.sym], clLengths[e.sym]);
+    if (e.bits) bw.write(e.extra, e.bits);
+  }
+  const llCodes = optCodes(llLengths);
+  const dCodes = optCodes(distLengths);
+  for (const s of seq) {
+    if (s.lit >= 0) bw.write(llCodes[s.lit], llLengths[s.lit]);
+    else {
+      const ls = OPT_LEN_SYM[s.len];
+      bw.write(llCodes[ls], llLengths[ls]);
+      const eb = OPT_LEN_EXTRA[ls - 257];
+      if (eb) bw.write(s.len - OPT_LEN_BASE[ls - 257], eb);
+      const ds = OPT_DIST_SYM[s.dist];
+      bw.write(dCodes[ds], distLengths[ds]);
+      const deb = OPT_DIST_EXTRA[ds];
+      if (deb) bw.write(s.dist - OPT_DIST_BASE[ds], deb);
+    }
+  }
+  bw.write(llCodes[256], llLengths[256]);
+}
+
+// Optimal-parse deflate of one filtered stream: fixed 64 KiB blocks, both
+// cost-model seeds per block (raw histogram + greedy parse), both refinement
+// passes on the per-block winner. Returns the zlib-wrapped bytes.
+function optDeflate(data: Uint8Array): Buffer {
+  const nBlocks = Math.ceil(data.length / OPT_BLOCK);
+  const bw = new OptBitWriter(data.length + 65536);
+  for (let b = 0; b < nBlocks; b++) {
+    const start = b * OPT_BLOCK;
+    const end = Math.min(data.length, start + OPT_BLOCK);
+    const measure = (seq: OptSym[]): { bytes: number; ll: Uint8Array; dd: Uint8Array } => {
+      const f = optFreqsOf(seq);
+      const ll = optLengths(f.llFreq, 15);
+      const dd = optLengths(f.dFreq, 15);
+      const tmp = new OptBitWriter((end - start) + 65536);
+      optEmitBlock(tmp, seq, true, ll, dd);
+      return { bytes: tmp.flush().length, ll, dd };
+    };
+    const fr = optFindFrontiers(data, start, end, OPT_CHAIN);
+    const greedy = optGreedyParse(data, start, end, fr);
+    const seeds: Array<[Uint8Array, Uint8Array]> = [];
+    {
+      const llFreq = new Uint32Array(288);
+      const dFreq = new Uint32Array(32);
+      for (let i = start; i < end; i++) llFreq[data[i]]++;
+      for (const s of greedy) if (s.lit < 0) { llFreq[OPT_LEN_SYM[s.len]]++; dFreq[OPT_DIST_SYM[s.dist]]++; }
+      llFreq[256] = 1;
+      seeds.push([optLengths(llFreq, 15), optLengths(dFreq, 15)]);
+    }
+    {
+      const f = optFreqsOf(greedy);
+      seeds.push([optLengths(f.llFreq, 15), optLengths(f.dFreq, 15)]);
+    }
+    let bestSeq: OptSym[] | null = null;
+    let bestBytes = Infinity;
+    let winLl: Uint8Array | null = null;
+    let winDd: Uint8Array | null = null;
+    const consider = (seq: OptSym[]): void => {
+      const m = measure(seq);
+      if (m.bytes < bestBytes) { bestBytes = m.bytes; bestSeq = seq; winLl = m.ll; winDd = m.dd; }
+    };
+    let winner: OptSym[] | null = null;
+    for (const [llL0, dL0] of seeds) {
+      const res = optDpParse(data, start, end, fr, llL0, dL0);
+      consider(res);
+      if (winner === null || bestSeq === res) winner = res;
+    }
+    for (let it = 0; it < 2; it++) {
+      const f = optFreqsOf(winner as OptSym[]);
+      const llL = optLengths(f.llFreq, 15);
+      const dL = optLengths(f.dFreq, 15);
+      winner = optDpParse(data, start, end, fr, llL, dL);
+      consider(winner);
+    }
+    optEmitBlock(bw, bestSeq as OptSym[], b === nBlocks - 1, winLl as Uint8Array, winDd as Uint8Array);
+  }
+  const rawDef = bw.flush();
+  const head = Buffer.from([0x78, 0xda]);
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32BE(adler32(data), 0);
+  return Buffer.concat([head, rawDef, tail]);
+}
+
 // ---------- Per-image compression ----------
 function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Array {
   const forms = formsOf(rgba, width, height);
@@ -482,10 +936,22 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
       const s = deflateSplit(bestCand.data, blockSize, constants.Z_DEFAULT_STRATEGY);
       consider(bestCand.form, s);
     }
-    // Per-row brute-force filter on the best non-palette form.
-    if (bestCand.form.colourType !== 3) {
-      const b9 = brute9(bestCand.form.samples, width, height, bestCand.form.bpp);
-      consider(bestCand.form, deflateWhole(b9));
+    // Optimal-parse deflate on noisy streams (zlib-9 ratio screen): the DP
+    // beats zlib where the stream is literal-heavy and loses (or ties)
+    // where it is match-heavy, so run it only where the ratio says the
+    // stream is noisy, and keep whichever deflate is smaller.
+    const ratio = bestCand.size / bestCand.data.length;
+    if (ratio > 0.022) {
+      if (bestCand.form.bpp === 1 && bestCand.form.colourType !== 3) {
+        // Grey (single-channel) streams also gain from per-row brute-force
+        // filtering, which the global filter choice misses; the optimal
+        // parse runs on that stream.
+        const b9 = brute9(bestCand.form.samples, width, height, bestCand.form.bpp);
+        consider(bestCand.form, deflateWhole(b9));
+        consider(bestCand.form, optDeflate(b9));
+      } else {
+        consider(bestCand.form, optDeflate(bestCand.data));
+      }
     }
   }
   if (best === null) throw new Error('no candidate');
